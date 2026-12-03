@@ -13,8 +13,10 @@ from typing import Sequence
 import numpy as np
 try:
     from .orbital_geometry import _equinoctial_sky_tracks
+    from .rv import MJUP_IN_MSUN, build_rv, rv_offsets, stellar_rv
 except ImportError:
     from orbital_geometry import _equinoctial_sky_tracks
+    from rv import MJUP_IN_MSUN, build_rv, rv_offsets, stellar_rv
 
 
 def _matplotlib():
@@ -538,7 +540,7 @@ def _draw_corner(samples: np.ndarray, names: list[str], title: str,
 def plot_orbital_corner(samples: np.ndarray, output_dir: Path, dpi: int,
                         flux_labels: Sequence[str] = ()) -> None:
     """Display posterior projections in the MCMC's regular orbital coordinates."""
-    names = [r"$a$ [AU]", r"$\lambda_0$ [rad]", r"$M_\star$ [$M_\odot$]",
+    names = [r"$a$ [AU]", r"$\lambda_0$ [rad]", r"$m_0$ [$M_\odot$]",
              r"$h$", r"$k$", r"$p$", r"$q$"]
     names.extend(flux_labels or [rf"$f_{{p,{j+1}}}$" for j in range(samples.shape[1] - 7)])
     _draw_corner(samples, names, "Keplerian posterior — sampling coordinates",
@@ -546,12 +548,14 @@ def plot_orbital_corner(samples: np.ndarray, output_dir: Path, dpi: int,
 
 
 def plot_physical_orbital_corner(samples: np.ndarray, output_dir: Path, dpi: int,
-                                 flux_labels: Sequence[str] = ()) -> None:
+                                 flux_labels: Sequence[str] = (), mp=None) -> None:
     """Display derived physical elements with a documented singularity gauge.
 
     At e=0 the argument of periapsis is undefined and fixed to zero; at i=0
     the ascending node is undefined and fixed to zero. These elements are
     presentation coordinates only and do not enter likelihood evaluation.
+    Angles are in kstacker's convention. m0 is the total mass: with `mp` (RV fit,
+    planet mass [Msun]) the star M = m0 - mp and the planet are shown separately.
     """
     a, lam, mass, h, k, p, q = np.asarray(samples, float)[:, :7].T
     eccentricity = np.hypot(h, k)
@@ -567,11 +571,44 @@ def plot_physical_orbital_corner(samples: np.ndarray, output_dir: Path, dpi: int
     ])
     names = [r"$a$ [AU]", r"$e$", r"$i$ [deg]", r"$\Omega$ [deg]",
              r"$\omega$ [deg]", r"$M_0$ [deg]", r"$M_\star$ [$M_\odot$]"]
+    if mp is not None:
+        physical[:, 6] = mass - mp
+        physical = np.column_stack([physical, mp / MJUP_IN_MSUN])
+        names.append(r"$m_p$ [$M_\mathrm{Jup}$]")
     if samples.shape[1] > 7:
         physical = np.column_stack([physical, samples[:, 7:]])
         names.extend(flux_labels or [rf"$f_{{p,{j+1}}}$" for j in range(samples.shape[1] - 7)])
     _draw_corner(physical, names, "Keplerian posterior — physical orbital elements",
                  output_dir / "physical_orbit", dpi)
+
+
+def plot_rv(rv, theta, x, destination: Path, dpi: int, title: str, draws=None) -> None:
+    """RV data minus the offsets and slopes beta_hat(theta, x), with the Keplerian model of (theta, x).
+
+    `rv` is the dict of `rv.build_rv`; `draws` = (theta (D, 7), x (D, n_rv)) adds posterior models as thin curves.
+    Bottom panel: residuals, i.e. stellar activity + noise (the GP is not subtracted).
+    """
+    plt = _style()
+    d, t_ref = rv["data"], rv["t_ref"]
+    y = d["y"] - d["A"] @ rv_offsets(theta, x, d, rv["cov"], t_ref)
+    residual = y - stellar_rv(theta, x[0], d["t"], t_ref)[0]
+    grid = np.linspace(d["t"].min(), d["t"].max(), 3000)
+    fig, (ax, res) = plt.subplots(2, 1, figsize=(12, 7), sharex=True, height_ratios=[3, 1],
+                                  constrained_layout=True)
+    if draws is not None:
+        ax.plot(grid, stellar_rv(draws[0], draws[1][:, 0], grid, t_ref).T, color="0.55", lw=0.5, alpha=0.25)
+    for j, name in enumerate(d["instruments"]):
+        m = d["inst"] == j
+        ax.errorbar(d["t"][m], y[m], d["yerr"][m], fmt=".", ms=3, lw=0.5, alpha=0.7, label=name)
+        res.errorbar(d["t"][m], residual[m], d["yerr"][m], fmt=".", ms=3, lw=0.5, alpha=0.7)
+    ax.plot(grid, stellar_rv(theta, x[0], grid, t_ref)[0], color="k", lw=1.5, label="Keplerian")
+    res.axhline(0.0, color="k", lw=1)
+    ax.set_ylabel("RV − offset − slope [m/s]")
+    res.set_ylabel("Residual [m/s]")
+    res.set_xlabel("Julian year")
+    ax.legend(fontsize=8, ncol=3, markerscale=2)
+    ax.set_title(f"{title} | $m_p$ = {x[0] / MJUP_IN_MSUN:.3f} $M_\\mathrm{{Jup}}$")
+    _save(fig, destination, dpi)
 
 
 def create_scientific_figures(instruments: Sequence, samples: np.ndarray,
@@ -580,8 +617,9 @@ def create_scientific_figures(instruments: Sequence, samples: np.ndarray,
                               max_orbit_tracks: int=900,
                               dpi: int=200,
                               mask_to_working_region: bool=True,
-                              align_to_first_epoch: bool=True) -> None:
-    """Export physical plots and all-epoch posterior overlays as PDF and PNG."""
+                              align_to_first_epoch: bool=True, rv=None) -> None:
+    """Export physical plots and all-epoch posterior overlays as PDF and PNG.
+    With `rv` (dict of `rv.build_rv`), the chain ends with the RV block: masses and RV figure."""
     if not instruments:return
     output_dir=Path(output_dir);output_dir.mkdir(parents=True,exist_ok=True)
     samples=np.asarray(samples,float); log_probability=np.asarray(log_probability,float)
@@ -609,12 +647,20 @@ def create_scientific_figures(instruments: Sequence, samples: np.ndarray,
         log_probability = log_probability[ids]
     print(f"[plots] scientific figures -> {output_dir}",flush=True)
     flux_labels = [f"Flux: {inst.name}" for inst in instruments if inst.flux_index is not None]
-    if samples.shape[1] != 7 + len(flux_labels):
-        raise ValueError("The chain does not match the configured instrument flux parameters")
+    n_imaging = 7 + len(flux_labels)
+    if samples.shape[1] < n_imaging + (0 if rv is None else len(rv["names"])):
+        raise ValueError("The chain does not match the configured flux and RV parameters")
+    samples, rv_samples = samples[:, :n_imaging], samples[:, n_imaging:]   # RV block after the imaging parameters
     plot_joint_sky_orbits(instruments,samples,log_probability,output_dir,dpi,
                           max_orbit_tracks=max_orbit_tracks)
     plot_orbital_corner(samples,output_dir,dpi,flux_labels)
-    plot_physical_orbital_corner(samples,output_dir,dpi,flux_labels)
+    plot_physical_orbital_corner(samples,output_dir,dpi,flux_labels,
+                                 mp=None if rv is None else rv_samples[:, 0])
+    if rv is not None:
+        best = int(np.argmax(log_probability))
+        ids = np.random.default_rng(2813).choice(len(samples), size=min(100, len(samples)), replace=False)
+        plot_rv(rv, samples[best, :7], rv_samples[best], output_dir / "rv_posterior", dpi,
+                "RV — MAP and 100 posterior draws", draws=(samples[ids, :7], rv_samples[ids]))
     for inst in instruments:
         plot_epoch_images(inst,samples,log_probability,output_dir,dpi,noise_floor,
                           mask_to_working_region=mask_to_working_region)
@@ -737,6 +783,7 @@ def create_figures_from_yaml(yaml_path: str) -> None:
     )
     configure_instrument_statistics(root, instruments, verbose=False)
     noise_floor = min(float(inst.noise_floor) for inst in instruments)
+    rv = build_rv(root["rv"], params.work_dir, t_ref) if root.get("rv") else None
     params._params = root
     output_settings = root.get("outputs", {}) or {}
     plots_settings = root.get("plots", {}) or {}
@@ -767,6 +814,7 @@ def create_figures_from_yaml(yaml_path: str) -> None:
             dpi=int(plots_settings.get("dpi", 200)),
             mask_to_working_region=bool(plots_settings.get("mask_to_working_region", True)),
             align_to_first_epoch=bool(plots_settings.get("align_to_first_epoch", True)),
+            rv=rv,
         )
         create_mcmc_diagnostics(
             chain, output_dir=figure_dir / "convergence",

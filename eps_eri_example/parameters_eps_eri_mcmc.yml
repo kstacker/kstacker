@@ -1,0 +1,92 @@
+# K-Stacker: eps Eri b, one simulated Roman CGI epoch (PACO maps) + DACE radial velocities.
+# Times are absolute Julian years (required with `rv:`).
+
+dist: 3.2198                    # pc (plx = 310.576 mas, Llop-Sayson et al., d [pc] = 1 [au] / plx [as])
+weighting: "invvar"
+t_ref_mode: "min_ts"
+random_seed: 20261228
+
+instruments:
+  - name: "RST_CGI"
+    method: "paco"
+    likelihood_mode: "signed_snr"
+    paco_maps_dir: "paco"         # alpha_hat_epoch_0_north.fits, var_alpha_epoch_0_north.fits
+    times_years: [2026.988364]    # 2026-12-28 00:00 UTC, Julian year
+    resol: 21.8                   # mas/pixel, corgisim constants.PIXEL_SCALE_ARCSEC = 0.0218
+    fwhm: 2.4                     # px (lambda/D/resol)
+    r_mask: 13.0                  # px, PACO mask r_min (~6 lambda/D)
+    r_mask_ext: 50.0              # px, PACO mask r_max (~20 lambda/D)
+
+radial_noise_recalibration:
+  mode: "none"                    # PACO variance
+
+priors:
+  a_bounds: [1.0, 10.0]
+  m0_bounds: [0.7, 0.95]          # total mass, uniform
+  la0_bounds: [0.0, 6.283185307179586]
+  e_max: 0.95
+  orbit_direction: "any"
+
+# One epoch does not constrain the orbit: start from the orbit used to inject the planet
+# (Llop-Sayson et al.: P = 7.278 yr, a = 3.517 AU, e = 0.044, i = 0.738, omega = 3.530, Omega = -2.882, tp = MJD 59482),
+# converted from the standard convention (orbitize / Octofitter) to kstacker's:
+#   i_k = pi - i, Omega_k = -Omega; m0 = a^3 / P^2; la0 = varpi_k + M(t_ref).
+# the sky only fixes (p, q) up to a sign, the RV picks this one (lnL_RV -5294 vs -5846 for -(p, q)).
+init_mode: "manual"
+init:
+  a_init: 3.517
+  la0_init: 4.666964
+  m0_init: 0.821283
+  h_init: 0.005652
+  k_init: 0.043635
+  p_init: 0.239409
+  q_init: -0.901438
+
+init_spread:
+  a: 0.003                        # relative
+  la0: 0.02
+  m0: 0.01                        # relative
+  hk: 0.01
+  pq: 0.02
+
+multistart:
+  enabled: false                  # not supported with rv
+
+rv:
+  data_dir: "rv"                  # DACE .rdb files, duplicates (HIRES_1, HAMILTON_2, HAMILTON_3) removed
+  outlier_cut: 5
+  init_spread_factor: 1.0e-3
+
+mcmc:
+  sampler: "reddemcee"
+  likelihood_mode: "signed_snr"
+  progress: true
+  sample_fp: false
+  reddemcee:                      # short run to measure the time per sweep and the swap rates
+    walkers: 80
+    burnin_sweeps: 100
+    production_sweeps: 200
+    thin: 1
+    temperatures: 8
+    beta_min: 1.0e-4
+    betas: null
+    inner_steps: 1
+    adapt_mode: "SAR"
+    adapt_tau: 700.0
+    adapt_nu: 0.30
+    stretch_a: 1.5
+    smd_history: true
+    tsw_history: true
+
+plots:
+  enabled: true
+  directory: "figures"
+  max_posterior_samples: 12000
+  max_orbit_tracks: 900
+  dpi: 220
+
+logging:
+  save_console: true
+outputs:
+  save_chain: true
+  chain_filename: "mcmc_chain_and_logprob.h5"

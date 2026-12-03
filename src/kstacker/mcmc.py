@@ -23,6 +23,7 @@ try:
     from .utils import Params
     from .console import _color, _print_section, ProgressReporter, console_progress, interactive_progress, console_status
     from .orbital_geometry import wrap_2pi, mean_motion, _equinoctial_sky_tracks
+    from .rv import rv_log_prior, rv_log_likelihood, build_rv, fit_rv_start
     from .direct_imaging import (
         Instrument,
         _get,
@@ -52,6 +53,7 @@ except ImportError:
     from utils import Params
     from console import _color, _print_section, ProgressReporter, console_progress, interactive_progress, console_status
     from orbital_geometry import wrap_2pi, mean_motion, _equinoctial_sky_tracks
+    from rv import rv_log_prior, rv_log_likelihood, build_rv, fit_rv_start
     from direct_imaging import (
         Instrument,
         _get,
@@ -473,6 +475,25 @@ def _flux_parameter_names(instruments: Sequence[Instrument]) -> list[str]:
     return [f"fp_{inst.name}" for inst in instruments if inst.flux_index is not None]
 
 
+def _n_sampled(instruments: Sequence[Instrument], rv: Optional[dict]) -> int:
+    """Chain dimension: 7 orbital + sampled fluxes + RV block (last columns)."""
+    return 7 + len(_flux_parameter_names(instruments)) + (0 if rv is None else len(rv["names"])) # helper that return the number of sampled parameters
+
+
+def _rv_log_prior(samples: np.ndarray, rv: Optional[dict]) -> np.ndarray:
+    """RV prior per row, 0 without RV."""
+    if rv is None:
+        return np.zeros(len(samples)) # return 1 zeros by walker
+    return rv_log_prior(samples[:, -len(rv["names"]):], rv["low"], rv["high"], rv["is_log"])
+
+
+def _rv_log_likelihood(samples: np.ndarray, rv: Optional[dict]) -> np.ndarray:
+    """RV log-likelihood per row, 0 without RV."""
+    if rv is None:
+        return np.zeros(len(samples)) # return 1 zeros by walker
+    return rv_log_likelihood(samples[:, :7], samples[:, -len(rv["names"]):], rv["data"], rv["cov"], rv["t_ref"])
+
+
 def log_probability(
     theta: np.ndarray,
     *,
@@ -486,6 +507,7 @@ def log_probability(
     likelihood_mode: str = "signed_snr",
     fp_bounds: tuple[float, float] = (1e-4, 1e2),
     fp_prior: str = "uniform",
+    rv: Optional[dict] = None,
 ) -> np.ndarray | float:
     """Evaluate one orbital prior and an independent likelihood per instrument.
 
@@ -494,21 +516,22 @@ def log_probability(
     but only for flux-mode instruments with `flux.sample: true`.
 
     A fixed instrument flux is not an MCMC coordinate and has no sampled
-    prior. The same function is evaluated during emcee and tempering.
+    prior. With `rv`, the RV block (see rv.rv_parameters) is appended last.
+    The same function is evaluated during emcee and tempering.
     """
     samples = np.asarray(theta, dtype=float)
     scalar = samples.ndim == 1
     if scalar:
         samples = samples[None, :]
-    expected = 7 + len(_flux_parameter_names(instruments))
+    expected = _n_sampled(instruments, rv)
     if samples.ndim != 2 or samples.shape[1] != expected:
-        raise ValueError(f"theta must have {expected} columns (7 orbital + {expected-7} flux)")
+        raise ValueError(f"theta must have {expected} columns (7 orbital + flux + RV)")
     prior = np.asarray(log_prior_hkpq(
         samples[:, :7], a_bounds=a_bounds, m0_bounds=m0_bounds,
         la0_bounds=(0.0, 2.0 * np.pi), e_max=e_max,
         orbit_direction=orbit_direction,
     ), dtype=float)
-    prior += _flux_log_priors(samples, instruments)
+    prior += _flux_log_priors(samples, instruments) + _rv_log_prior(samples, rv)
     valid = np.isfinite(prior)
     answer = np.full(samples.shape[0], -np.inf)
     if np.any(valid):
@@ -516,7 +539,7 @@ def log_probability(
             samples[valid], instruments=instruments,
             noise_floor=noise_floor, weighting=weighting,
             likelihood_mode=likelihood_mode, fp_bounds=fp_bounds,
-        )
+        ) + _rv_log_likelihood(samples[valid], rv)
     return float(answer[0]) if scalar else answer
 
 
@@ -1249,34 +1272,26 @@ def run_emcee_hybrid(
 def _prior_only_scalar(theta: np.ndarray, lp_kwargs: Mapping[str, Any]) -> float:
     """The exact same prior term used by the cold posterior in emcee."""
     samples = np.asarray(theta, dtype=float)
-    instruments = lp_kwargs["instruments"]
-    if samples.ndim != 1 or samples.size != 7 + len(_flux_parameter_names(instruments)):
+    if samples.ndim != 1:
         return -np.inf
-    prior = float(log_prior_hkpq(
-        samples[:7], a_bounds=lp_kwargs["a_bounds"],
-        m0_bounds=lp_kwargs["m0_bounds"],
-        la0_bounds=(0.0, 2.0*np.pi), e_max=lp_kwargs["e_max"],
-        orbit_direction=lp_kwargs["orbit_direction"],
-    ))
-    if not np.isfinite(prior):
-        return -np.inf
-    return prior + float(_flux_log_priors(samples[None, :], instruments)[0])
+    return float(_prior_only_batch(samples[None, :], lp_kwargs)[0]) # copy of _prior_only_batch for 1 walker
 
 
 def _likelihood_only_scalar(theta: np.ndarray, lp_kwargs: Mapping[str, Any]) -> float:
     """The likelihood terms used by adaptive parallel tempering."""
+    theta = np.asarray(theta, dtype=float)
     return float(total_direct_imaging_log_likelihood(
-        np.asarray(theta, dtype=float), instruments=lp_kwargs["instruments"],
+        theta, instruments=lp_kwargs["instruments"],
         noise_floor=lp_kwargs["noise_floor"], weighting=lp_kwargs["weighting"],
         likelihood_mode=lp_kwargs["likelihood_mode"], fp_bounds=lp_kwargs["fp_bounds"],
-    ))
+    )) + float(_rv_log_likelihood(theta[None, :], lp_kwargs.get("rv"))[0]) # add RV
 
 
 def _prior_only_batch(samples: np.ndarray, lp_kwargs: Mapping[str, Any]) -> np.ndarray:
     """Vectorized `_prior_only_scalar`: same terms, same -inf convention, per row."""
     samples = np.asarray(samples, dtype=float)
     instruments = lp_kwargs["instruments"]
-    expected = 7 + len(_flux_parameter_names(instruments))
+    expected = _n_sampled(instruments, lp_kwargs.get("rv"))
     if samples.ndim != 2 or samples.shape[1] != expected:
         return np.full(samples.shape[0] if samples.ndim == 2 else 1, -np.inf)
     prior = np.asarray(log_prior_hkpq(
@@ -1288,7 +1303,8 @@ def _prior_only_batch(samples: np.ndarray, lp_kwargs: Mapping[str, Any]) -> np.n
     finite = np.isfinite(prior)
     out = np.full(prior.shape, -np.inf, dtype=float)
     if np.any(finite):
-        out[finite] = prior[finite] + _flux_log_priors(samples[finite], instruments)
+        out[finite] = (prior[finite] + _flux_log_priors(samples[finite], instruments)
+                       + _rv_log_prior(samples[finite], lp_kwargs.get("rv"))) # add RV
     return out
 
 
@@ -1331,7 +1347,7 @@ class _VectorizedPTLogProb:
                 weighting=self.lp_kwargs["weighting"],
                 likelihood_mode=self.lp_kwargs["likelihood_mode"],
                 fp_bounds=self.lp_kwargs["fp_bounds"],
-            ), dtype=float)
+            ), dtype=float) + _rv_log_likelihood(coords[inside], self.lp_kwargs.get("rv"))
             log_like[inside] = like
             log_prob[inside] = prior[inside] + like * betas[inside]
         return list(zip(log_prob.tolist(), log_like.tolist()))
@@ -2473,6 +2489,32 @@ def _run_mcmc_from_yaml_impl(yaml_path: str):
         theta_init = _resolve_init_vector(root, priors, m0_bounds)
         print("[init] mode='manual' — using YAML 'init'")
 
+    # Joint imaging + RV: the walker centre is the RV fit started from θ_init (a, la0, h, k, x; m0, p, q fixed).
+    rv_cfg = root.get("rv")
+    rv = None
+    if rv_cfg:
+        if multistart_cfg["enabled"]:
+            raise ValueError("rv: multistart is not supported with RV data") # multistart test several orbit family
+        if ts_global.min() < 1000.0:
+            raise ValueError("rv: imaging times must be absolute Julian years, like the RV dates")
+        _print_section("RV STARTING FIT")
+        rv = build_rv(rv_cfg, params.work_dir, t_ref)
+        theta_fit, x_rv, lnl_rv = fit_rv_start(theta_init, rv["x0"], rv["data"], rv["cov"], t_ref,
+                                               rv["low"], rv["high"], rv["scale"], a_bounds)
+        a, _, m0, h, k = theta_fit[:5]
+        print(f"[rv] {len(rv['data']['t'])} points, {len(rv['data']['instruments'])} instruments, {len(rv['names'])} RV parameters")
+        print(f"[rv] lnL_RV = {lnl_rv:.1f} | P = {np.sqrt(a**3 / m0):.3f} yr, e = {np.hypot(h, k):.3f}, "
+              f"mp = {x_rv[0] / 9.5458e-4:.3f} MJup | (p, q) flipped: {theta_fit[5] == -theta_init[5]}")
+        theta_init = theta_fit
+        plot_cfg = root.get("plots", {}) or {}
+        if plot_cfg.get("enabled", True):
+            try:
+                from .scientific_plots import plot_rv
+            except ImportError:
+                from scientific_plots import plot_rv
+            plot_rv(rv, theta_fit, x_rv, Path(params.get_path("values_dir")) / str(plot_cfg.get("directory", "figures"))
+                    / "science" / "rv_start", int(plot_cfg.get("dpi", 200)), "RV — starting fit")
+
     theta_init = _clip_theta_init_to_bounds(
         theta_init,
         a_bounds=a_bounds,
@@ -2613,6 +2655,11 @@ def _run_mcmc_from_yaml_impl(yaml_path: str):
             columns.append(np.clip(values, low + margin, high - margin))
         p0 = np.column_stack([p0] + columns)
         print("[init] sampled instrument fluxes: " + ", ".join(flux_names))
+    # RV block last: uniform cloud of half-width scale * init_spread_factor, strictly inside the bounds.
+    if rv is not None:
+        s_rv = rv["scale"] * float(rv_cfg.get("init_spread_factor", 1.0e-3)) # half width for each rv parameters
+        centre = np.clip(x_rv, rv["low"] + s_rv, rv["high"] - s_rv) # if fit at bound, clip
+        p0 = np.column_stack([p0, centre + s_rv * np.random.uniform(-1.0, 1.0, (len(p0), len(centre)))]) # add to HCI cloud
     # The entry-point likelihood always resolves the floor from its Instrument.
     # This fallback is used only by lower-level calls without instrument metadata.
     noise_floor = min(float(inst.noise_floor) for inst in instruments)
@@ -2628,14 +2675,11 @@ def _run_mcmc_from_yaml_impl(yaml_path: str):
         likelihood_mode=mconf["likelihood_mode"],
         fp_bounds=mconf["fp_bounds"],
         fp_prior=mconf["fp_prior"],
+        rv=rv,
     )
 
     # Starting outside the prior would give NaN acceptance ratios in the samplers.
-    start_prior = np.asarray(log_prior_hkpq(
-        p0[:, :7], a_bounds=a_bounds, m0_bounds=m0_bounds,
-        la0_bounds=(0.0, 2.0 * np.pi), e_max=e_max,
-        orbit_direction=orbit_direction,
-    ), dtype=float) + _flux_log_priors(p0, instruments)
+    start_prior = _prior_only_batch(p0, lp_kwargs)
     n_outside_prior = int(np.sum(~np.isfinite(start_prior)))
     print(f"[init] walkers outside the prior at start: {n_outside_prior} / {len(p0)}")
     if n_outside_prior:
@@ -2678,12 +2722,14 @@ def _run_mcmc_from_yaml_impl(yaml_path: str):
     # ── (11) Extract thinned flattened products and save chain ──
     flat = sampler.get_chain(discard=0, thin=mconf["thin"], flat=True)
 
+    # Chain columns: orbit, sampled fluxes, then the RV block.
+    parameter_names = ["a", "la0", "m0", "h", "k", "p", "q"] + flux_names + (rv["names"] if rv is not None else [])
     save_cfg = root.get("outputs", {}) or {}
     if _bool_from_config(save_cfg.get("save_chain", True), True):
         save_mcmc_chains_and_logprob(
             params=params, sampler=sampler, thin=mconf["thin"], discard=0,
             filename=str(save_cfg.get("chain_filename", "mcmc_chain_and_logprob.h5")),
-            parameter_names=["a", "la0", "m0", "h", "k", "p", "q"] + flux_names,
+            parameter_names=parameter_names,
         )
 
     # ── (12) Scientific and convergence plots ──
@@ -2725,11 +2771,12 @@ def _run_mcmc_from_yaml_impl(yaml_path: str):
                 dpi=int(plot_config.get("dpi", 200)),
                 mask_to_working_region=bool(plot_config.get("mask_to_working_region", True)),
                 align_to_first_epoch=bool(plot_config.get("align_to_first_epoch", True)),
+                rv=rv,
             )
             create_mcmc_diagnostics(
                 sampler, output_dir=plot_dir / "convergence", thin=mconf["thin"],
                 dpi=int(plot_config.get("dpi", 200)),
-                parameter_names=["a", "la0", "m0", "h", "k", "p", "q"] + flux_names,
+                parameter_names=parameter_names,
             )
 
         except Exception as exc:
@@ -2744,9 +2791,8 @@ def _run_mcmc_from_yaml_impl(yaml_path: str):
     print(f"[MCMC] mean acceptance fraction = {acc:.3f}")
     try:
         tau   = sampler.get_autocorr_time(discard=0, thin=mconf["thin"], tol=0)
-        names = ["a", "la0", "m0", "h", "k", "p", "q"] + flux_names
         print("[MCMC] integrated autocorrelation time (steps):")
-        for name_, t_ in zip(names, tau):
+        for name_, t_ in zip(parameter_names, tau):
             print(f"  {name_:>4s}: {t_:.1f}")
         if hasattr(sampler, "pt_sampler"):
             print(f"[MCMC] reddemcee steps are lines (inner steps): 1 sweep = {sampler.lines_per_sweep} lines; "
