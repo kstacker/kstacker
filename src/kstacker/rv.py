@@ -133,19 +133,19 @@ def _gp_names(n_inst):
 
 
 def _marginalise(cov, r, A):
-    """Marginal lnL over beta (flat improper prior, constants dropped) and beta_hat = M^-1 b.
+    """Marginal lnL over beta and beta_hat = M^-1 b.
     `cov` must already hold the jitters and GP (set_param)."""
-    # whitening w(v) = D^-1/2 L^-1 v, so that w(u) . w(v) = u^T C^-1 v
-    Wz = np.array([cov.solveL(v) for v in np.column_stack([r, A]).T]) / cov.sqD()
-    z, W = Wz[0], Wz[1:]                     # (N,), (2 n_inst, N)
+    # z and W avoid computing C⁻1 NxN with C = LDL.T
+    z = cov.solveL(r) / cov.sqD() # solveL(r) = L⁻1 r, 1/sqD = D⁻1/2                              
+    W = np.array([cov.solveL(a) for a in A.T]) / cov.sqD()
     M, b = W @ W.T, W @ z                    # A^T C^-1 A, A^T C^-1 r
-    beta = np.linalg.solve(M, b)
-    return cov.loglike(r) + 0.5 * b @ beta - 0.5 * np.linalg.slogdet(M)[1], beta
+    beta = np.linalg.solve(M, b) # beta = M⁻1.b
+    return cov.loglike(r) + 0.5 * b @ beta - 0.5 * np.linalg.slogdet(M)[1], beta # for a vector, b = b.T in numpy
 
 
 def rv_log_likelihood(theta, x, data, cov, t_ref):
     """RV log-likelihood (W,), analytically marginalised over the offset and slope of each instrument
-    (flat improper prior, constant terms dropped): lnL(r) + 1/2 b^T M^-1 b - 1/2 ln det M,
+    (constant removed, no prior on beta): lnL(r) + 1/2 b^T M^-1 b - 1/2 ln det M,
     with r the residuals before offsets, M = A^T C^-1 A and b = A^T C^-1 r.
 
     theta (W, 7): orbit (a, la0, m0, h, k, p, q), shared with imaging.

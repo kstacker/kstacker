@@ -31,7 +31,6 @@ priors:
 # (Llop-Sayson et al.: P = 7.278 yr, a = 3.517 AU, e = 0.044, i = 0.738, omega = 3.530, Omega = -2.882, tp = MJD 59482),
 # converted from the standard convention (orbitize / Octofitter) to kstacker's:
 #   i_k = pi - i, Omega_k = -Omega; m0 = a^3 / P^2; la0 = varpi_k + M(t_ref).
-# the sky only fixes (p, q) up to a sign, the RV picks this one (lnL_RV -5294 vs -5846 for -(p, q)).
 init_mode: "manual"
 init:
   a_init: 3.517
@@ -55,18 +54,18 @@ multistart:
 rv:
   data_dir: "rv"                  # DACE .rdb files, duplicates (HIRES_1, HAMILTON_2, HAMILTON_3) removed
   outlier_cut: 5
-  init_spread_factor: 1.0e-3
+  init_spread_factor: 0.1         # RV walker cloud half-width = 0.1 x parameter scale (for mp: 0.01 MJup)
 
 mcmc:
   sampler: "reddemcee"
   likelihood_mode: "signed_snr"
   progress: true
   sample_fp: false
-  reddemcee:                      # short run to measure the time per sweep and the swap rates
+  reddemcee:
     walkers: 80
-    burnin_sweeps: 100
-    production_sweeps: 200
-    thin: 1
+    burnin_sweeps: 3000
+    production_sweeps: 10000
+    thin: 10
     temperatures: 8
     beta_min: 1.0e-4
     betas: null
